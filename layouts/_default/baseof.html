@@ -14,10 +14,14 @@
   {{- $dappledEnabled = .Site.Params.dappledLight -}}
 {{- end -}}
 <body data-style="{{ $style }}" data-dappled="{{ if $dappledEnabled }}on{{ else }}off{{ end }}"{{ if eq .Section "guestbook" }} class="page-guestbook"{{ end }}>
-  <div class="dappled-layer" aria-hidden="true">
+  <div class="dappled-layer" id="dappled-layer" aria-hidden="true">
     <div class="dappled-layer__wash"></div>
-    <div class="dappled-layer__shadows" id="dappled-shadows"></div>
-    <div class="dappled-layer__bokeh" id="dappled-bokeh"></div>
+    <div class="dappled-layer__stage" id="dappled-stage">
+      <div class="dappled-plane dappled-plane--far" id="dappled-far"></div>
+      <div class="dappled-plane dappled-plane--mid" id="dappled-mid"></div>
+      <div class="dappled-plane dappled-plane--near" id="dappled-near"></div>
+      <div class="dappled-plane dappled-plane--bokeh" id="dappled-bokeh"></div>
+    </div>
     <div class="dappled-layer__grain"></div>
   </div>
   <div class="desk">

@@ -642,26 +642,31 @@ body[data-dappled="off"] {
 }
 
 /* ============================================================
-   Unified Dappled Layer — CSS-Tricks effect + theme-switch architecture
+   Unified Dappled Layer — Procedural Canvas + CSS Compositor
    ============================================================ */
 :root {
   --dappled-paper-alpha: 0.72;
-  --dappled-shadow-color: rgba(40, 50, 65, 0.62);
+  --dappled-shadow-color: rgba(40, 50, 65, 0.56);
   --dappled-shadow-opacity: 1;
+  --dappled-fringe-color: rgba(248, 210, 132, 0.42);
   --dappled-bokeh-color: rgba(255, 248, 230, 0.85);
-  --dappled-bokeh-blur: 18px;
-  --dappled-bokeh-opacity: 0.9;
+  --dappled-bokeh-blur: 22px;
+  --dappled-bokeh-opacity: 0.72;
   --dappled-wash-1: rgba(255, 246, 231, 0.84);
   --dappled-wash-2: rgba(255, 255, 255, 0.26);
   --dappled-grain-opacity: 0.12;
+  --dappled-blur-far: 15px;
+  --dappled-blur-mid: 6.5px;
+  --dappled-blur-near: 2.2px;
 }
 
 [data-style="warm"] {
   --dappled-paper-alpha: 0.70;
-  --dappled-shadow-color: rgba(75, 45, 15, 0.64);
+  --dappled-shadow-color: rgba(82, 48, 18, 0.58);
+  --dappled-fringe-color: rgba(255, 190, 92, 0.58);
   --dappled-bokeh-color: rgba(255, 238, 200, 0.88);
-  --dappled-bokeh-blur: 16px;
-  --dappled-bokeh-opacity: 0.92;
+  --dappled-bokeh-blur: 20px;
+  --dappled-bokeh-opacity: 0.88;
   --dappled-wash-1: rgba(255, 225, 184, 0.88);
   --dappled-wash-2: rgba(255, 244, 222, 0.28);
   --dappled-grain-opacity: 0.14;
@@ -669,33 +674,42 @@ body[data-dappled="off"] {
 
 [data-style="sky"] {
   --dappled-paper-alpha: 0.72;
-  --dappled-shadow-color: rgba(34, 66, 98, 0.54);
+  --dappled-shadow-color: rgba(34, 66, 98, 0.5);
+  --dappled-fringe-color: rgba(255, 255, 255, 0.48);
   --dappled-bokeh-color: rgba(240, 250, 255, 0.82);
-  --dappled-bokeh-blur: 14px;
-  --dappled-bokeh-opacity: 0.92;
+  --dappled-bokeh-blur: 18px;
+  --dappled-bokeh-opacity: 0.65;
   --dappled-wash-1: rgba(221, 241, 255, 0.82);
   --dappled-wash-2: rgba(255, 255, 255, 0.24);
   --dappled-grain-opacity: 0.11;
+  --dappled-blur-far: 14px;
+  --dappled-blur-mid: 8px;
+  --dappled-blur-near: 4px;
 }
 
 [data-style="night"] {
   --dappled-paper-alpha: 0.86;
   --dappled-shadow-color: rgba(0, 4, 14, 0.48);
-  --dappled-shadow-opacity: 0.7;
-  --dappled-bokeh-color: rgba(180, 200, 240, 0.35);
-  --dappled-bokeh-blur: 22px;
-  --dappled-bokeh-opacity: 0.65;
+  --dappled-shadow-opacity: 0.82;
+  --dappled-fringe-color: rgba(164, 198, 255, 0.38);
+  --dappled-bokeh-color: rgba(180, 200, 240, 0.38);
+  --dappled-bokeh-blur: 24px;
+  --dappled-bokeh-opacity: 0.62;
   --dappled-wash-1: rgba(74, 102, 148, 0.2);
   --dappled-wash-2: rgba(124, 170, 255, 0.06);
   --dappled-grain-opacity: 0.16;
+  --dappled-blur-far: 12px;
+  --dappled-blur-mid: 5px;
+  --dappled-blur-near: 1.6px;
 }
 
 [data-style="spring"] {
   --dappled-paper-alpha: 0.70;
-  --dappled-shadow-color: rgba(32, 62, 36, 0.56);
+  --dappled-shadow-color: rgba(32, 62, 36, 0.52);
+  --dappled-fringe-color: rgba(236, 218, 130, 0.48);
   --dappled-bokeh-color: rgba(255, 245, 210, 0.82);
-  --dappled-bokeh-blur: 16px;
-  --dappled-bokeh-opacity: 0.88;
+  --dappled-bokeh-blur: 20px;
+  --dappled-bokeh-opacity: 0.82;
   --dappled-wash-1: rgba(228, 244, 214, 0.84);
   --dappled-wash-2: rgba(244, 255, 239, 0.24);
   --dappled-grain-opacity: 0.11;
@@ -718,7 +732,7 @@ body[data-dappled="off"] .dappled-layer {
 }
 
 .dappled-layer__wash,
-.dappled-layer__shapes,
+.dappled-layer__stage,
 .dappled-layer__grain {
   position: absolute;
   inset: 0;
@@ -741,78 +755,86 @@ body[data-dappled="off"] .dappled-layer {
     radial-gradient(42rem 28rem at 82% 4%, rgba(255, 255, 255, 0.35) 0%, transparent 56%);
 }
 
-/* 枝影由 SVG 绘制（锐/柔焦平面在 SVG 分组滤镜里），容器不再整体模糊 */
-.dappled-layer__shadows {
-  position: absolute;
-  inset: -8%;
+/* 三档光学焦平面容器（模糊静态烘焙在位图中，运行期零实时滤镜重算） */
+.dappled-layer__stage {
+  inset: -6%;
   opacity: calc(var(--dappled-enabled) * var(--dappled-shadow-opacity, 1));
-  animation: dappledDrift 36s ease-in-out infinite alternate;
 }
 
-.dappled-svg {
+.dappled-plane {
+  position: absolute;
+  inset: 0;
+}
+
+/* screen 混合让光池真正"发亮"而非盖一层白 */
+.dappled-plane--bokeh {
+  mix-blend-mode: screen;
+  opacity: calc(var(--dappled-enabled) * var(--dappled-bokeh-opacity, 0.72));
+}
+
+/* 独立枝簇/垂柳/云朵静态烘焙画布：各自锚定枝根、错开阵风相位，纯 GPU transform 合成 */
+.dappled-sprite {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  filter: url(#dw-wind);
+  display: block;
+  pointer-events: none;
+  will-change: transform;
 }
 
-/* Firefox 的 SVG 位移滤镜走 CPU，太贵：关掉风动，保留摇曳动画 */
-@supports (-moz-appearance: none) {
-  .dappled-svg {
-    filter: none;
+@media (prefers-reduced-motion: no-preference) {
+  .dappled-sprite--bough {
+    animation: boughGust var(--sway-dur, 12s) ease-in-out var(--sway-delay, 0s) infinite;
+  }
+
+  .dappled-sprite--twig {
+    animation: twigGust var(--sway-dur, 8.5s) ease-in-out var(--sway-delay, 0s) infinite;
+  }
+
+  .dappled-sprite--willow {
+    animation: willowGust var(--sway-dur, 7.5s) ease-in-out var(--sway-delay, 0s) infinite;
+  }
+
+  .dappled-sprite--cloud {
+    animation: cloudGlide var(--sway-dur, 52s) ease-in-out var(--sway-delay, 0s) infinite alternate;
+  }
+
+  .dappled-plane--bokeh .dappled-sprite {
+    animation: dappledDrift 28s ease-in-out -8s infinite alternate;
+  }
+
+  /* warm 主题的 bokeh 层是静止木窗格内的斜阳，与窗棂保持对齐不漂移 */
+  [data-style="warm"] .dappled-plane--bokeh .dappled-sprite {
+    animation: none;
   }
 }
 
-/* 风的节奏：阵风急推 → 回弹 → 余颤 → 静息（非对称，避免钟摆/水波感）
-   整树慢摇、一级枝独立摆动、垂枝大幅拂动，相位由 JS 随机化 */
-@keyframes treeSway {
-  0%, 100% { transform: rotate(-0.55deg); }
-  52%      { transform: rotate(1.05deg); }
-  70%      { transform: rotate(0.3deg); }
-  85%      { transform: rotate(0.7deg); }
+/* 非对称阵风曲线：静息 → 阵风顺推 → 轻柔回弹 → 余颤（绕各自枝根锚点旋转） */
+@keyframes boughGust {
+  0%, 100% { transform: rotate(-0.6deg); }
+  38%      { transform: rotate(1.5deg); }
+  58%      { transform: rotate(0.45deg); }
+  76%      { transform: rotate(0.95deg); }
 }
 
-@keyframes branchSway {
-  0%, 100% { transform: rotate(-0.85deg); }
-  48%      { transform: rotate(1.35deg); }
-  66%      { transform: rotate(0.2deg); }
-  83%      { transform: rotate(0.8deg); }
-}
-
-@keyframes strandSway {
+@keyframes twigGust {
   0%, 100% { transform: rotate(-1.0deg); }
-  45%      { transform: rotate(1.5deg); }
-  64%      { transform: rotate(0.25deg); }
-  82%      { transform: rotate(0.85deg); }
+  36%      { transform: rotate(2.3deg); }
+  56%      { transform: rotate(0.5deg); }
+  74%      { transform: rotate(1.35deg); }
 }
 
-/* 云影平移：极慢的横向漂移（sky 主题） */
-@keyframes cloudDrift {
-  from { transform: translate3d(-7px, 0, 0); }
-  to   { transform: translate3d(7px, 0, 0); }
+@keyframes willowGust {
+  0%, 100% { transform: rotate(-1.4deg) skewX(0deg); }
+  38%      { transform: rotate(2.8deg) skewX(-2.2deg); }
+  58%      { transform: rotate(0.6deg) skewX(-0.5deg); }
+  76%      { transform: rotate(1.7deg) skewX(-1.2deg); }
 }
 
-/* screen 混合让光池真正"发亮"而非盖一层白（CSS-Tricks dappled light 的思路：
-   暗调铺底，光从叶隙透出来发光） */
-.dappled-layer__bokeh {
-  position: absolute;
-  inset: -8%;
-  filter: blur(var(--dappled-bokeh-blur, 18px));
-  mix-blend-mode: screen;
-  opacity: calc(var(--dappled-enabled) * var(--dappled-bokeh-opacity, 0.7));
-  animation: dappledDrift 30s ease-in-out -8s infinite alternate;
-}
-
-/* Warm bokeh light spots */
-.dappled-bokeh {
-  position: absolute;
-  border-radius: 50%;
-  background: radial-gradient(
-    circle,
-    var(--dappled-bokeh-color) 0%,
-    transparent 72%
-  );
+@keyframes cloudGlide {
+  from { transform: translate3d(-3.5%, 0, 0); }
+  to   { transform: translate3d(3.5%, 0.4%, 0); }
 }
 
 .dappled-layer__grain {
@@ -880,11 +902,11 @@ body[data-dappled="off"] .dappled-layer {
     inset: -12% -18% -2% -22%;
   }
 
-  .dappled-layer__shadows {
-    --dappled-shadow-opacity: 0.8;
+  .dappled-layer__stage {
+    --dappled-shadow-opacity: 0.82;
   }
 
-  .dappled-layer__bokeh {
+  .dappled-plane--bokeh {
     --dappled-bokeh-blur: 20px;
     --dappled-bokeh-opacity: 0.5;
   }
@@ -896,22 +918,6 @@ body[data-dappled="off"] .dappled-layer {
   .paper {
     backdrop-filter: blur(10px) saturate(110%) brightness(1.02);
     -webkit-backdrop-filter: blur(10px) saturate(110%) brightness(1.02);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dappled-layer__shadows,
-  .dappled-layer__bokeh,
-  .dappled-layer__grain {
-    animation: none;
-  }
-
-  .dappled-svg {
-    filter: none;
-  }
-
-  .dappled-svg * {
-    animation: none !important;
   }
 }
 
