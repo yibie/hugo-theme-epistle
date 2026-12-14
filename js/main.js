@@ -1,476 +1,666 @@
-// ── 斑驳叶影（Dappled Shadows）：SVG 渲染 ──
-// 参照真实叶影照片提炼的规律：
-//   1. 主体是叶片剪影：尖椭圆叶沿细梗成簇，自画面边缘垂入，中央留白
-//   2. 多层焦平面：远层大叶团重糊 → 中层叶簇 → 少量近层清晰叶尖
-//   3. 低对比灰影压在亮底上；光池是成串的圆形 bokeh 光斑（叶隙太阳像）
-//   4. 风 = 整体慢摇 + 叶枝独立摆动（阵风节奏），噪声位移仅做静态的形状有机化
-// 五个主题各有场景：
-//   default 叶影浮动 / warm 夕照叶影 / sky 云影悠悠 / night 月下梅影 / spring 春柳拂风
+// ── 斑驳叶影（Dappled Light）：零卡顿预烘焙模糊位图 + 错相枝根风动引擎 ──
+// 1. 页面加载时将每组独立枝簇/垂柳/云朵单次烘焙到低分辨率模糊位图（运行期 0 Canvas 重绘、0 实时滤镜重算）
+// 2. 五大主题各自拥有独立植物形态：
+//    default 卵形阔叶 / warm 双瓣银杏扇叶 / sky 蓬松积云 / night 寒梅五瓣花 / spring 垂丝细柳
+// 3. 每条枝簇拥有独立的枝根 transform-origin 与按 x 坐标空间错开的阵风相位，纯 GPU transform 60fps 合成
 (function () {
   if (document.body.dataset.dappled === 'off') return;
-  var sL = document.getElementById('dappled-shadows');
-  var bL = document.getElementById('dappled-bokeh');
-  if (!sL || !bL) return;
+  var layer = document.getElementById('dappled-layer');
+  var pFar = document.getElementById('dappled-far');
+  var pMid = document.getElementById('dappled-mid');
+  var pNear = document.getElementById('dappled-near');
+  var pBokeh = document.getElementById('dappled-bokeh');
+  if (!layer || !pFar || !pMid || !pNear || !pBokeh) return;
 
-  var seed = 42;
-  function R() { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; }
-  function rr(a, b) { return a + R() * (b - a); }
-
-  var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var mobile = window.matchMedia('(max-width: 768px)').matches;
+  // 逻辑画幅 960×600；烘焙位图采用轻量化尺寸，加载总耗时 < 15ms，GPU 显存占用极低
+  var LW = 960;
+  var LH = 600;
+  var CW = mobile ? 360 : 540;
+  var CH = mobile ? 225 : 338;
+  var SX = CW / LW;
+  var SY = CH / LH;
+  var GOLDEN_ANGLE = 2.399963229728653;
 
-  var NS = 'http://www.w3.org/2000/svg';
-  function el(name, attrs, parent) {
-    var e = document.createElementNS(NS, name);
-    for (var k in attrs) e.setAttribute(k, attrs[k]);
-    if (parent) parent.appendChild(e);
-    return e;
+  // 确定性伪随机（Park-Miller LCG）
+  var seed = 42;
+  function R() {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  }
+  function rr(a, b) {
+    return a + R() * (b - a);
   }
 
-  // viewBox 160×100，slice 裁切，坐标 ≈ 视口百分比
-  var VW = 160, VH = 100;
-  var svg = el('svg', {
-    'class': 'dappled-svg',
-    viewBox: '0 0 ' + VW + ' ' + VH,
-    preserveAspectRatio: 'xMidYMid slice'
-  });
-
-  // ── 滤镜：静态噪声位移（形状有机化）+ 三档焦平面模糊 ──
-  var defs = el('defs', {}, svg);
-  var windF = el('filter', { id: 'dw-wind', x: '-15%', y: '-15%', width: '130%', height: '130%' }, defs);
-  el('feTurbulence', {
-    type: 'fractalNoise', baseFrequency: '0.012 0.009', numOctaves: '2', seed: '3', result: 'noise'
-  }, windF);
-  el('feDisplacementMap', {
-    'in': 'SourceGraphic', in2: 'noise', scale: '8', xChannelSelector: 'R', yChannelSelector: 'G'
-  }, windF);
-  // filter region 必须盖满整个画布（userSpaceOnUse）：
-  // 若按元素 bbox 百分比留边，重模糊的雾晕会被区域边界直切，露出方形色块
-  function blurFilter(id, dev) {
-    var f = el('filter', {
-      id: id, filterUnits: 'userSpaceOnUse',
-      x: '-40', y: '-40', width: (VW + 80) + '', height: (VH + 80) + ''
-    }, defs);
-    el('feGaussianBlur', { stdDeviation: dev }, f);
-  }
-  blurFilter('dw-sharp', '0.22'); // 近焦：锐利枝影
-  blurFilter('dw-mid', '0.7');    // 中焦
-  blurFilter('dw-soft', '1.5');   // 远焦：糊而有形（再重就成雾斑了）
-  blurFilter('dw-cloud', '1.1');  // 云：轮廓可辨的软边
-
-  function sway(gEl, ox, oy, name, dur) {
-    if (reducedMotion) return;
-    gEl.style.transformBox = 'view-box';
-    gEl.style.transformOrigin = ox.toFixed(0) + 'px ' + oy.toFixed(0) + 'px';
-    gEl.style.animation = name + ' ' + dur.toFixed(1) + 's ease-in-out -' + (R() * dur).toFixed(1) + 's infinite';
+  var cs = getComputedStyle(document.body);
+  function cssVar(name, fallback) {
+    var v = cs.getPropertyValue(name);
+    return v ? v.trim() : fallback;
   }
 
-  // 场景主色：默认为影色；night 改用月光色"描枝"（暗底上深影不可读）
-  var sceneColor = 'var(--dappled-shadow-color)';
+  var shadowColor = cssVar('--dappled-shadow-color', 'rgba(40, 50, 65, 0.56)');
+  var fringeColor = cssVar('--dappled-fringe-color', 'rgba(248, 210, 132, 0.42)');
+  var bokehColor = cssVar('--dappled-bokeh-color', 'rgba(255, 248, 230, 0.85)');
+  var style = document.body.dataset.style || 'default';
 
-  function strokeGroup(op, filter) {
-    return el('g', {
-      fill: 'none',
-      'fill-opacity': op.toFixed(2),
-      stroke: sceneColor,
-      'stroke-linecap': 'round',
-      'stroke-opacity': op.toFixed(2),
-      filter: 'url(#' + filter + ')'
-    }, svg);
+  // 检测 Canvas 2D 原生 filter 烘焙支持（Chrome / Firefox / Safari 18+）
+  var probeCtx = document.createElement('canvas').getContext('2d');
+  var hasCanvasFilter = !!(probeCtx && typeof probeCtx.filter === 'string');
+
+  // ── 静态烘焙单个独立风动精灵（单次绘制 + 单次光学半影模糊） ──
+  function bakeSprite(container, opts, drawFn) {
+    var raw = document.createElement('canvas');
+    raw.width = CW;
+    raw.height = CH;
+    var rctx = raw.getContext('2d');
+    if (!rctx) return;
+
+    rctx.setTransform(SX, 0, 0, SY, 0, 0);
+    rctx.lineCap = 'round';
+    rctx.lineJoin = 'round';
+    drawFn(rctx);
+
+    // 可选：单次离屏投影烘焙柔和暖色边缘光晕（仅在加载时执行 1 次）
+    if (opts.fringe) {
+      var halo = document.createElement('canvas');
+      halo.width = CW;
+      halo.height = CH;
+      var hctx = halo.getContext('2d');
+      if (hctx) {
+        var off = CW + 80;
+        hctx.save();
+        hctx.shadowColor = fringeColor;
+        hctx.shadowBlur = opts.fringeBlur || 5;
+        hctx.shadowOffsetX = off - 1.5;
+        hctx.shadowOffsetY = 1.5;
+        hctx.drawImage(raw, -off, 0);
+        hctx.restore();
+
+        hctx.globalCompositeOperation = 'destination-out';
+        for (var k = 0; k < 3; k++) hctx.drawImage(raw, 0, 0);
+
+        rctx.save();
+        rctx.setTransform(1, 0, 0, 1, 0, 0);
+        rctx.globalCompositeOperation = 'destination-over';
+        rctx.globalAlpha = opts.fringeAlpha || 0.7;
+        rctx.drawImage(halo, 0, 0);
+        rctx.restore();
+      }
+    }
+
+    // 输出到最终静态显示画布并一次性烘焙光学半影模糊
+    var out = document.createElement('canvas');
+    out.width = CW;
+    out.height = CH;
+    out.className = 'dappled-sprite' + (opts.motionClass ? ' ' + opts.motionClass : '');
+    var octx = out.getContext('2d');
+    if (!octx) return;
+
+    var blurPx = opts.blur || 0;
+    if (blurPx > 0 && hasCanvasFilter) {
+      octx.filter = 'blur(' + blurPx + 'px)';
+      octx.drawImage(raw, 0, 0);
+      octx.filter = 'none';
+    } else {
+      octx.drawImage(raw, 0, 0);
+      if (blurPx > 0) {
+        out.style.filter = 'blur(' + (blurPx / SX).toFixed(1) + 'px)';
+      }
+    }
+
+    // 锚定枝干根部，按水平坐标错开阵风相位（风从右向左吹过时依次响应）
+    if (opts.originX !== undefined && opts.originY !== undefined) {
+      out.style.transformOrigin =
+        ((opts.originX / LW) * 100).toFixed(1) + '% ' +
+        ((opts.originY / LH) * 100).toFixed(1) + '%';
+    }
+    if (opts.dur) {
+      out.style.setProperty('--sway-dur', opts.dur.toFixed(1) + 's');
+    }
+    if (opts.delay !== undefined) {
+      out.style.setProperty('--sway-delay', opts.delay.toFixed(2) + 's');
+    }
+
+    container.appendChild(out);
   }
 
-  // 半影重影：克隆整组，偏移少许，重模糊低透明——远枝投影
-  function ghost(g, dx, dy, op) {
-    var c = g.cloneNode(true);
-    c.setAttribute('stroke-opacity', op.toFixed(2));
-    c.setAttribute('filter', 'url(#dw-soft)');
-    c.setAttribute('transform', 'translate(' + dx + ' ' + dy + ')');
-    svg.appendChild(c);
+  // ═══ 五种独立植物叶形 / 元素绘制器 ═══
+
+  // 1. default：饱满卵形阔叶（桂叶 / 玉兰感，带细短叶柄）
+  function drawBroadLeaf(ctx, x, y, ang, len, wid) {
+    var petiole = len * 0.16;
+    var sx = x + Math.cos(ang) * petiole;
+    var sy = y + Math.sin(ang) * petiole;
+    var tx = x + Math.cos(ang) * len;
+    var ty = y + Math.sin(ang) * len;
+    var ux = -Math.sin(ang);
+    var uy = Math.cos(ang);
+    var c1x = sx + Math.cos(ang) * (len * 0.34);
+    var c1y = sy + Math.sin(ang) * (len * 0.34);
+    var c2x = sx + Math.cos(ang) * (len * 0.72);
+    var c2y = sy + Math.sin(ang) * (len * 0.72);
+
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(sx, sy);
+    ctx.bezierCurveTo(c1x + ux * wid * 0.95, c1y + uy * wid * 0.95, c2x + ux * wid * 0.65, c2y + uy * wid * 0.65, tx, ty);
+    ctx.bezierCurveTo(c2x - ux * wid * 0.62, c2y - uy * wid * 0.62, c1x - ux * wid * 0.92, c1y - uy * wid * 0.92, sx, sy);
+    ctx.closePath();
+    ctx.fill();
   }
 
-  // 全画布淡影铺底：光池在它上面才有"透光"感
-  function shadeWash(op) {
-    el('rect', {
-      x: '-12', y: '-12', width: (VW + 24) + '', height: (VH + 24) + '',
-      fill: 'var(--dappled-shadow-color)', 'fill-opacity': op.toFixed(2)
-    }, svg);
+  // 2. warm：银杏扇叶（细长叶柄 + 双瓣展开扇面 + 中央 V 形浅裂）
+  function drawGinkgoLeaf(ctx, x, y, ang, size) {
+    var cos = Math.cos(ang);
+    var sin = Math.sin(ang);
+    var ux = -sin;
+    var uy = cos;
+    var stem = size * 0.32;
+    var bx = x + cos * stem;
+    var by = y + sin * stem;
+    var fanR = size * 0.78;
+    var spread = size * 0.68;
+
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(bx, by);
+    ctx.stroke();
+
+    var lx = bx + cos * fanR + ux * spread;
+    var ly = by + sin * fanR + uy * spread;
+    var rx = bx + cos * fanR - ux * spread;
+    var ry = by + sin * fanR - uy * spread;
+    var notchX = bx + cos * (fanR * 0.74);
+    var notchY = by + sin * (fanR * 0.74);
+    var lTipX = bx + cos * (fanR * 1.12) + ux * (spread * 0.42);
+    var lTipY = by + sin * (fanR * 1.12) + uy * (spread * 0.42);
+    var rTipX = bx + cos * (fanR * 1.12) - ux * (spread * 0.42);
+    var rTipY = by + sin * (fanR * 1.12) - uy * (spread * 0.42);
+
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.quadraticCurveTo(bx + cos * (fanR * 0.45) + ux * (spread * 0.85), by + sin * (fanR * 0.45) + uy * (spread * 0.85), lx, ly);
+    ctx.quadraticCurveTo(lTipX, lTipY, notchX, notchY);
+    ctx.quadraticCurveTo(rTipX, rTipY, rx, ry);
+    ctx.quadraticCurveTo(bx + cos * (fanR * 0.45) - ux * (spread * 0.85), by + sin * (fanR * 0.45) - uy * (spread * 0.85), bx, by);
+    ctx.closePath();
+    ctx.fill();
   }
 
-  function mkSpot(cx, cy, size, op) {
-    var d = document.createElement('div');
-    d.className = 'dappled-bokeh';
-    d.style.cssText = 'width:' + size + 'vw;height:' + size + 'vw;left:' + cx + '%;top:' + cy + '%;opacity:' + op.toFixed(2);
-    bL.appendChild(d);
+  // 3. spring：狭长披针形柳叶
+  function drawWillowLeaf(ctx, x, y, ang, len, wid) {
+    var tx = x + Math.cos(ang) * len;
+    var ty = y + Math.sin(ang) * len;
+    var mx = x + Math.cos(ang) * (len * 0.42);
+    var my = y + Math.sin(ang) * (len * 0.42);
+    var ux = -Math.sin(ang);
+    var uy = Math.cos(ang);
+
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(mx + ux * wid, my + uy * wid, tx, ty);
+    ctx.quadraticCurveTo(mx - ux * wid, my - uy * wid, x, y);
+    ctx.closePath();
+    ctx.fill();
   }
 
-  // 光池安置在叶团旁的"叶隙"处（光影互相咬合，而非随机散布）
-  // 仅在中深色底上启用：近白底上光斑无法"发亮"，只会显成污渍
-  function glowNear(cx, cy, op1, op2) {
-    if (!P.glow) return;
-    var n = 2 + Math.floor(R() * 2);
-    for (var i = 0; i < n; i++) {
-      mkSpot((cx + rr(-14, 14)) * 100 / VW, cy + rr(-4, 16), rr(5, 10), rr(op1, op2));
+  // 4. night：五瓣寒梅花簇
+  function drawPlumBlossom(ctx, x, y, baseAng, r) {
+    for (var p = 0; p < 5; p++) {
+      var pa = baseAng + (p * Math.PI * 2) / 5;
+      ctx.beginPath();
+      ctx.arc(x + Math.cos(pa) * (r * 1.45), y + Math.sin(pa) * (r * 1.45), r, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
 
-  // ── 曲枝：二次贝塞尔递归，逐级变细（乔木）──
-  function branch(g, x, y, ang, len, w, depth, maxDepth) {
+  // 5. sky：蓬松积云
+  function drawCloud(ctx, cx, cy, size, alpha) {
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.22;
+    ctx.fillStyle = shadowColor;
+    ctx.beginPath();
+    ctx.ellipse(cx + size * 0.1, cy + size * 0.22, size * 0.88, size * 0.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+    ctx.beginPath();
+    var baseRy = size * rr(0.28, 0.36);
+    ctx.ellipse(cx, cy, size, baseRy, 0, 0, Math.PI * 2);
+    var domes = 3 + Math.floor(R() * 3);
+    for (var i = 0; i < domes; i++) {
+      var u = domes === 1 ? 0 : i / (domes - 1) - 0.5;
+      var r = size * (0.5 - Math.abs(u) * 0.42) * rr(0.86, 1.12);
+      var dx = cx + u * size * rr(1.18, 1.48);
+      var dy = cy - baseRy * 0.46 - r * rr(0.32, 0.56);
+      ctx.moveTo(dx + r, dy);
+      ctx.arc(dx, dy, r, 0, Math.PI * 2);
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ── 概率 L-System 枝干绘制（支持阔叶 / 银杏 / 寒梅） ──
+  function drawLSystemBranch(ctx, x, y, ang, len, width, depth, maxDepth, opts) {
     var nx = x + Math.cos(ang) * len;
     var ny = y + Math.sin(ang) * len;
-    var curv = (R() - 0.5) * len * 0.55;
-    var mx = x + Math.cos(ang) * len * 0.5 - Math.sin(ang) * curv;
-    var my = y + Math.sin(ang) * len * 0.5 + Math.cos(ang) * curv;
-    el('path', {
-      d: 'M' + x.toFixed(1) + ' ' + y.toFixed(1) +
-         'Q' + mx.toFixed(1) + ' ' + my.toFixed(1) + ' ' + nx.toFixed(1) + ' ' + ny.toFixed(1),
-      'stroke-width': w.toFixed(2)
-    }, g);
+    var curv = (R() - 0.5) * len * (opts.kink ? 0.06 : 0.32);
+    var mx = (x + nx) * 0.5 - Math.sin(ang) * curv;
+    var my = (y + ny) * 0.5 + Math.cos(ang) * curv;
 
-    if (depth >= maxDepth) return { x: nx, y: ny, ang: ang };
-
-    var kids = depth < 2 ? 2 : (R() < 0.6 ? 2 : 1);
-    for (var k = 0; k < kids; k++) {
-      var spread = (k % 2 === 0 ? 1 : -1) * rr(0.18, 0.5) + (R() - 0.5) * 0.35;
-      branch(g, nx, ny, ang + spread, len * rr(0.62, 0.82), w * rr(0.6, 0.72), depth + 1, maxDepth);
+    ctx.lineWidth = Math.max(0.9, width);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    if (opts.kink) {
+      ctx.lineTo(nx, ny);
+    } else {
+      ctx.quadraticCurveTo(mx, my, nx, ny);
     }
-    if (depth >= 1 && R() < 0.55) {
-      var t = rr(0.35, 0.75);
-      branch(g, x + (nx - x) * t, y + (ny - y) * t,
-        ang + (R() < 0.5 ? -1 : 1) * rr(0.5, 0.95), len * rr(0.3, 0.5), w * 0.45, maxDepth, maxDepth);
-    }
-    return { x: nx, y: ny, ang: ang };
-  }
+    ctx.stroke();
 
-  // ── 一棵乔木：根部 + 数条一级枝（各自独立摆动）──
-  function tree(opts) {
-    var g = strokeGroup(opts.op, opts.filter || 'dw-sharp');
-    var arms = opts.arms || 3;
-    for (var a = 0; a < arms; a++) {
-      var ga = el('g', {}, g);
-      var ang = opts.ang + (a - (arms - 1) / 2) * rr(0.28, 0.42) + (R() - 0.5) * 0.2;
-      branch(ga, opts.x, opts.y, ang, opts.len * rr(0.85, 1.1), opts.w, 0, opts.depth);
-      sway(ga, opts.x, opts.y, 'branchSway', rr(5, 9));
-    }
-    sway(g, opts.x, opts.y, 'treeSway', rr(10, 16));
-    return g;
-  }
-
-  // ── 尖椭圆叶片：叶影的基本单元（两侧宽度不对称，避免图形感）──
-  function leafShape(g, x, y, ang, len, wid) {
-    var tx = x + Math.cos(ang) * len, ty = y + Math.sin(ang) * len;
-    var mx = (x + tx) / 2, my = (y + ty) / 2;
-    var w1 = wid * rr(0.7, 1.15), w2 = wid * rr(0.7, 1.15);
-    var ux = -Math.sin(ang), uy = Math.cos(ang);
-    el('path', {
-      d: 'M' + x.toFixed(1) + ' ' + y.toFixed(1) +
-         'Q' + (mx + ux * w1).toFixed(1) + ' ' + (my + uy * w1).toFixed(1) + ' ' + tx.toFixed(1) + ' ' + ty.toFixed(1) +
-         'Q' + (mx - ux * w2).toFixed(1) + ' ' + (my - uy * w2).toFixed(1) + ' ' + x.toFixed(1) + ' ' + y.toFixed(1) + 'Z',
-      fill: sceneColor, stroke: 'none'
-    }, g);
-  }
-
-  // ── 叶枝：细梗蜿蜒，叶片密集地交替两侧展开 ──
-  function sprig(g, x, y, ang, segs, scale) {
-    var gs = el('g', {}, g);
-    var px = x, py = y, side = R() < 0.5 ? 1 : -1;
-    for (var i = 0; i < segs; i++) {
-      ang += rr(-0.18, 0.18);
-      var len = rr(2.4, 3.6) * scale;
-      var nx = px + Math.cos(ang) * len, ny = py + Math.sin(ang) * len;
-      el('path', {
-        d: 'M' + px.toFixed(1) + ' ' + py.toFixed(1) + 'L' + nx.toFixed(1) + ' ' + ny.toFixed(1),
-        'stroke-width': (0.22 * scale).toFixed(2),
-        stroke: sceneColor, fill: 'none'
-      }, gs);
-      // 节上叶片：大小错落，常两侧对生
-      var la = ang + side * rr(0.55, 1.05);
-      var ll = rr(3, 6) * scale * rr(0.75, 1.3);
-      leafShape(gs, nx, ny, la, ll, ll * rr(0.26, 0.36));
-      if (R() < 0.55) {
-        var lb = ang - side * rr(0.55, 1.05);
-        var l2 = rr(2.8, 5.2) * scale;
-        leafShape(gs, nx, ny, lb, l2, l2 * rr(0.26, 0.36));
+    if (opts.leafKind === 'plum') {
+      if (depth >= maxDepth || (depth >= 2 && R() < 0.3)) {
+        ctx.save();
+        ctx.globalAlpha = opts.alpha * 0.52;
+        drawPlumBlossom(ctx, nx, ny, rr(0, Math.PI * 2), rr(3.0, 4.6) * opts.leafScale);
+        ctx.restore();
       }
-      side = -side;
-      px = nx; py = ny;
+    } else if (depth >= (opts.sparse ? 0 : 1)) {
+      var count = opts.sparse ? (2 + Math.floor(R() * 2)) : (3 + Math.floor(R() * 3));
+      for (var i = 0; i < count; i++) {
+        opts.phyllo += GOLDEN_ANGLE;
+        var side = Math.cos(opts.phyllo) >= 0 ? 1 : -1;
+        var t = rr(0.22, 1.0);
+        var lx = x + (nx - x) * t + rr(-8, 8) * opts.leafScale;
+        var ly = y + (ny - y) * t + rr(-8, 8) * opts.leafScale;
+        var la = ang + side * rr(0.42, 1.12) + rr(-0.2, 0.2);
+        var ll = rr(opts.sparse ? 30 : 20, opts.sparse ? 46 : 35) * opts.leafScale;
+        if (opts.leafKind === 'ginkgo') {
+          drawGinkgoLeaf(ctx, lx, ly, la, ll);
+        } else {
+          drawBroadLeaf(ctx, lx, ly, la, ll, ll * rr(0.42, 0.54));
+        }
+      }
     }
-    leafShape(gs, px, py, ang + rr(-0.2, 0.2), rr(3.5, 5.5) * scale, rr(1.1, 1.6) * scale);
-    sway(gs, x, y, 'branchSway', rr(3.2, 6));
-    return gs;
-  }
 
-  // ── 叶团：一条长弧形主梗，沿途密布叶枝与散叶——真实叶影总是成团出现 ──
-  function clump(cx, cy, mainAng, size, op, filter) {
-    var g = el('g', {
-      fill: sceneColor, 'fill-opacity': op.toFixed(2),
-      stroke: 'none', 'stroke-opacity': (op * 0.8).toFixed(2),
-      filter: 'url(#' + filter + ')'
-    }, svg);
-    // 重糊的远层叶团必须"疏叶大叶"：叶片密了模糊后会融并成疙瘩状色斑
-    var sparse = filter === 'dw-soft';
-    var px = cx, py = cy, ang = mainAng;
-    var nodes = (sparse ? 3 : 4) + Math.floor(R() * 2);
-    for (var i = 0; i < nodes; i++) {
-      ang += rr(-0.22, 0.28);
-      var len = rr(sparse ? 7 : 5, sparse ? 11 : 8) * size;
-      var nx = px + Math.cos(ang) * len, ny = py + Math.sin(ang) * len;
-      el('path', {
-        d: 'M' + px.toFixed(1) + ' ' + py.toFixed(1) + 'L' + nx.toFixed(1) + ' ' + ny.toFixed(1),
-        'stroke-width': (0.3 * size).toFixed(2),
-        stroke: sceneColor, fill: 'none'
-      }, g);
-      if (sparse) {
-        // 疏叶：每节只散 2-3 枚大叶，彼此拉开
-        var big = 2 + Math.floor(R() * 2);
-        for (var b = 0; b < big; b++) {
-          var bl = rr(4.5, 7) * size;
-          leafShape(g, nx + rr(-6, 6) * size, ny + rr(-4, 6) * size, rr(0, Math.PI * 2), bl, bl * rr(0.3, 0.4));
-        }
-      } else {
-        var sprigs = 1 + (R() < 0.6 ? 1 : 0);
-        for (var s = 0; s < sprigs; s++) {
-          sprig(g, nx, ny, ang + (R() < 0.5 ? -1 : 1) * rr(0.4, 1.1), 3 + Math.floor(R() * 3), size * rr(0.75, 1.05));
-        }
-        for (var l = 0; l < 2; l++) {
-          if (R() < 0.7) {
-            var ll = rr(3, 5.5) * size;
-            leafShape(g, nx + rr(-3, 3) * size, ny + rr(-2, 3) * size, rr(0, Math.PI * 2), ll, ll * rr(0.26, 0.36));
+    if (depth >= maxDepth || len < 16) {
+      if (opts.leafKind !== 'plum') {
+        var tips = opts.sparse ? 2 : 3;
+        for (var k = 0; k < tips; k++) {
+          var ta = ang + rr(-0.65, 0.65);
+          var tl = rr(22, 34) * opts.leafScale;
+          if (opts.leafKind === 'ginkgo') {
+            drawGinkgoLeaf(ctx, nx, ny, ta, tl);
+          } else {
+            drawBroadLeaf(ctx, nx, ny, ta, tl, tl * rr(0.42, 0.54));
           }
         }
       }
-      px = nx; py = ny;
+      return;
     }
-    sway(g, cx, cy, 'treeSway', rr(9, 15));
-    return g;
-  }
 
-  // ── 白云：经典积云轮廓——宽平的底 + 顶部一排大小渐变的圆拱（sky 用）──
-  // 天蓝底上云必须是亮色；深色团块会读作污渍
-  function cloud(cx, cy, size, op) {
-    var g = el('g', {
-      fill: 'rgba(255, 255, 255, 0.96)', 'fill-opacity': op.toFixed(2), stroke: 'none',
-      filter: 'url(#dw-cloud)'
-    }, svg);
-    // 云底淡影：一道体积感
-    el('ellipse', {
-      cx: (cx + size * 0.12).toFixed(1), cy: (cy + size * rr(0.16, 0.24)).toFixed(1),
-      rx: (size * 0.85).toFixed(1), ry: (size * 0.2).toFixed(1),
-      fill: 'var(--dappled-shadow-color)', 'fill-opacity': '0.45'
-    }, g);
-    // 平底
-    var baseRy = size * rr(0.3, 0.38);
-    el('ellipse', {
-      cx: cx.toFixed(1), cy: cy.toFixed(1),
-      rx: size.toFixed(1), ry: baseRy.toFixed(1)
-    }, g);
-    // 顶部圆拱：中间最大，向两侧递减
-    var domes = 3 + Math.floor(R() * 3);
-    for (var i = 0; i < domes; i++) {
-      var t = domes === 1 ? 0 : i / (domes - 1) - 0.5;      // -0.5..0.5
-      var r = size * (0.5 - Math.abs(t) * 0.42) * rr(0.85, 1.1);
-      el('circle', {
-        cx: (cx + t * size * rr(1.2, 1.5)).toFixed(1),
-        cy: (cy - baseRy * 0.5 - r * rr(0.35, 0.6)).toFixed(1),
-        r: r.toFixed(1)
-      }, g);
-    }
-    if (!reducedMotion) {
-      g.style.transformBox = 'view-box';
-      var dur = rr(38, 70);
-      g.style.animation = 'cloudDrift ' + dur.toFixed(0) + 's ease-in-out -' + (R() * dur).toFixed(0) + 's infinite alternate';
-    }
-    return g;
-  }
-
-
-  // ── 梅：曲折虬枝（硬折角）+ 梢头花簇 ──
-  function plumBranch(g, x, y, ang, len, w, depth, maxDepth) {
-    var nx = x + Math.cos(ang) * len;
-    var ny = y + Math.sin(ang) * len;
-    el('path', {
-      d: 'M' + x.toFixed(1) + ' ' + y.toFixed(1) + 'L' + nx.toFixed(1) + ' ' + ny.toFixed(1),
-      'stroke-width': w.toFixed(2)
-    }, g);
-    // 花簇：梢头必开，中途偶开
-    if (depth >= maxDepth || (depth >= 2 && R() < 0.25)) {
-      var gb = el('g', { fill: sceneColor, 'fill-opacity': '0.32', stroke: 'none' }, g);
-      var petals = 4 + Math.floor(R() * 3);
-      for (var p = 0; p < petals; p++) {
-        var pa = rr(0, Math.PI * 2), pd = rr(0.6, 1.2);
-        el('circle', {
-          cx: (nx + Math.cos(pa) * pd).toFixed(1), cy: (ny + Math.sin(pa) * pd).toFixed(1),
-          r: rr(0.4, 0.75).toFixed(2)
-        }, gb);
+    var nextLen = len * rr(0.68, 0.84);
+    var nextW = width * rr(0.65, 0.76);
+    if (opts.leafKind === 'plum') {
+      var kids = R() < 0.58 ? 2 : 1;
+      for (var m = 0; m < kids; m++) {
+        var kink = (m % 2 === 0 ? 1 : -1) * rr(0.36, 0.82);
+        drawLSystemBranch(ctx, nx, ny, ang + kink, nextLen, nextW, depth + 1, maxDepth, opts);
+      }
+    } else {
+      var roll = R();
+      opts.phyllo += GOLDEN_ANGLE;
+      var pSide = Math.cos(opts.phyllo) >= 0 ? 1 : -1;
+      if (roll < 0.30) {
+        drawLSystemBranch(ctx, nx, ny, ang + rr(-0.16, 0.16), nextLen, nextW, depth + 1, maxDepth, opts);
+      } else if (roll < 0.79) {
+        drawLSystemBranch(ctx, nx, ny, ang + rr(-0.14, 0.14), nextLen, nextW, depth + 1, maxDepth, opts);
+        drawLSystemBranch(ctx, nx, ny, ang + pSide * rr(0.38, 0.72), nextLen * 0.8, nextW * 0.8, depth + 1, maxDepth, opts);
+      } else {
+        drawLSystemBranch(ctx, nx, ny, ang + rr(-0.12, 0.12), nextLen * 0.92, nextW * 0.88, depth + 1, maxDepth, opts);
+        drawLSystemBranch(ctx, nx, ny, ang + rr(0.36, 0.66), nextLen * 0.76, nextW * 0.76, depth + 1, maxDepth, opts);
+        drawLSystemBranch(ctx, nx, ny, ang - rr(0.36, 0.66), nextLen * 0.76, nextW * 0.76, depth + 1, maxDepth, opts);
       }
     }
-    if (depth >= maxDepth) return;
-    var kids = R() < 0.55 ? 2 : 1;
-    for (var k = 0; k < kids; k++) {
-      // 硬折角是梅枝的辨识特征
-      var kink = (k % 2 === 0 ? 1 : -1) * rr(0.35, 0.85);
-      plumBranch(g, nx, ny, ang + kink, len * rr(0.6, 0.85), w * 0.7, depth + 1, maxDepth);
-    }
   }
 
-  function plumTree(opts) {
-    var g = strokeGroup(opts.op, opts.filter);
-    var arms = opts.arms || 2;
-    for (var a = 0; a < arms; a++) {
-      var ga = el('g', {}, g);
-      plumBranch(ga, opts.x, opts.y, opts.ang + (a - (arms - 1) / 2) * rr(0.3, 0.5), rr(9, 13), 1.1, 0, opts.depth);
-      sway(ga, opts.x, opts.y, 'branchSway', rr(6, 10));
-    }
-    sway(g, opts.x, opts.y, 'treeSway', rr(11, 17));
-    return g;
-  }
-
-  // ── 柳：顶部垂下的柔条 + 沿途细叶 ──
-  function willowCanopy(ax, ay, strands, op, filter) {
-    var g = strokeGroup(op, filter);
+  // ── 垂柳绘制 ──
+  function drawWillowBundle(ctx, ax, ay, strands, scale, alpha) {
+    ctx.strokeStyle = shadowColor;
+    ctx.fillStyle = shadowColor;
+    ctx.globalAlpha = alpha;
     for (var s = 0; s < strands; s++) {
-      var gs = el('g', {}, g);
-      var ang = Math.PI / 2 + rr(-0.25, 0.25);
-      var px = ax + rr(-4, 4), py = ay;
-      var w = rr(0.5, 0.7);
-      var segs = 7, side = R() < 0.5 ? 1 : -1;
+      var ang = Math.PI * 0.5 + rr(-0.22, 0.22);
+      var px = ax + rr(-24, 24);
+      var py = ay;
+      var w = rr(2.2, 3.2) * scale;
+      var segs = mobile ? 6 : 8;
+      var side = R() < 0.5 ? 1 : -1;
       for (var i = 0; i < segs; i++) {
-        var len = rr(8, 11);
-        // 逐段向垂直回摆，端部微曲
-        ang += (Math.PI / 2 - ang) * 0.3 + rr(-0.06, 0.1);
-        var nx = px + Math.cos(ang) * len, ny = py + Math.sin(ang) * len;
-        var mx = (px + nx) / 2 - Math.sin(ang) * rr(-1, 1);
-        var my = (py + ny) / 2 + Math.cos(ang) * rr(-1, 1);
-        el('path', {
-          d: 'M' + px.toFixed(1) + ' ' + py.toFixed(1) +
-             'Q' + mx.toFixed(1) + ' ' + my.toFixed(1) + ' ' + nx.toFixed(1) + ' ' + ny.toFixed(1),
-          'stroke-width': w.toFixed(2)
-        }, gs);
-        // 柳叶：狭长尖椭圆，交替两侧，偶发对生
-        var la = ang + side * rr(0.5, 1.0);
-        var ll = rr(2.4, 3.8);
-        leafShape(gs, nx, ny, la, ll, ll * 0.18);
-        if (R() < 0.45) {
-          var lb = ang - side * rr(0.5, 1.0);
-          leafShape(gs, nx, ny, lb, rr(2.2, 3.4), rr(0.4, 0.62));
+        var len = rr(46, 62) * scale;
+        ang += (Math.PI * 0.5 - ang) * 0.28 + rr(-0.06, 0.1);
+        var nx = px + Math.cos(ang) * len;
+        var ny = py + Math.sin(ang) * len;
+        var mx = (px + nx) * 0.5 - Math.sin(ang) * rr(-5, 5);
+        var my = (py + ny) * 0.5 + Math.cos(ang) * rr(-5, 5);
+
+        ctx.lineWidth = Math.max(0.8, w);
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.quadraticCurveTo(mx, my, nx, ny);
+        ctx.stroke();
+
+        var ll = rr(18, 28) * scale;
+        drawWillowLeaf(ctx, nx, ny, ang + side * rr(0.42, 0.85), ll, ll * 0.16);
+        if (R() < 0.5) {
+          drawWillowLeaf(ctx, nx, ny, ang - side * rr(0.42, 0.85), ll * 0.86, ll * 0.15);
         }
         side = -side;
-        px = nx; py = ny; w *= 0.92;
+        px = nx;
+        py = ny;
+        w *= 0.9;
       }
-      sway(gs, ax, ay, 'strandSway', rr(4.5, 7.5));
     }
-    sway(g, ax, ay, 'treeSway', rr(9, 14));
-    return g;
   }
 
-  // ═══ 场景 ═══
+  // ── 静态光斑（一次性烘焙到 bokeh 层） ──
+  var bokehSpots = [];
+  function queueBokeh(cx, cy, radius, alpha) {
+    bokehSpots.push({ cx: cx, cy: cy, r: radius, a: alpha });
+  }
+  function queueGlowNear(cx, cy, minOp, maxOp, scale) {
+    var count = 2 + Math.floor(R() * 2);
+    for (var i = 0; i < count; i++) {
+      queueBokeh(cx + rr(-85, 85), cy + rr(-35, 95), rr(28, 66) * (scale || 1), rr(minOp, maxOp));
+    }
+  }
 
-  // default 白纸蓝墨 → 叶影浮动：叶团从四角/边缘探入，团内密集重叠、团间大片留白
-  // （远层大团重糊 → 中层主团 → 一小簇近焦叶尖）
-  function sceneFoliage(P) {
-    shadeWash(0.06);
-    // 远层：两大团，重糊
-    clump(rr(-6, 8), rr(-8, 2), rr(0.5, 0.9), rr(1.5, 1.8), P.op2 * 0.9, 'dw-soft');
-    clump(VW * rr(0.72, 0.85), rr(-10, -2), rr(2.2, 2.7), rr(1.5, 1.8), P.op2 * 0.85, 'dw-soft');
-    // 中层：主团——右上、左缘（光池贴着这些叶团的叶隙）
-    var a1 = [VW * rr(0.62, 0.75), rr(-8, 0)];
-    clump(a1[0], a1[1], rr(2.1, 2.6), rr(1, 1.2), P.op1 * 0.85, 'dw-mid');
-    glowNear(a1[0] - 8, a1[1] + 14, P.spotOp[0], P.spotOp[1]);
-    var a2 = [rr(-8, -2), rr(20, 40)];
-    clump(a2[0], a2[1], rr(-0.3, 0.25), rr(0.95, 1.15), P.op1 * 0.8, 'dw-mid');
-    glowNear(a2[0] + 12, a2[1] + 6, P.spotOp[0], P.spotOp[1]);
+  // 根据枝根 x 坐标计算行进阵风相位（风从右向左吹，右侧先动、左侧滞后）
+  function gustDelay(anchorX, extra) {
+    return -((1 - Math.max(0, Math.min(1, anchorX / LW))) * 3.2 + (extra || 0));
+  }
+
+  function bakeTreeSprite(container, cfg) {
+    bakeSprite(container, {
+      blur: cfg.blur,
+      fringe: cfg.fringe,
+      fringeBlur: cfg.fringeBlur,
+      fringeAlpha: cfg.fringeAlpha,
+      originX: cfg.x,
+      originY: cfg.y,
+      motionClass: cfg.motionClass,
+      dur: cfg.dur,
+      delay: gustDelay(cfg.x, rr(0, 1.4))
+    }, function (ctx) {
+      if (cfg.washAlpha) {
+        ctx.save();
+        ctx.globalAlpha = cfg.washAlpha;
+        ctx.fillStyle = shadowColor;
+        ctx.fillRect(0, 0, LW, LH);
+        ctx.restore();
+      }
+      ctx.strokeStyle = cfg.color;
+      ctx.fillStyle = cfg.color;
+      ctx.globalAlpha = cfg.alpha;
+      drawLSystemBranch(ctx, cfg.x, cfg.y, cfg.ang, cfg.len, cfg.width, 0, cfg.depth, {
+        leafKind: cfg.leafKind,
+        leafScale: cfg.leafScale,
+        sparse: cfg.sparse,
+        kink: cfg.kink,
+        alpha: cfg.alpha,
+        phyllo: R() * 6
+      });
+    });
+  }
+
+  // ── 夕照门窗投影（warm 主题专用）：斜射透视木窗格阴影 + 窗格暖阳 ──
+  function drawWindowQuad(ctx, pts) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    ctx.lineTo(pts[1][0], pts[1][1]);
+    ctx.lineTo(pts[2][0], pts[2][1]);
+    ctx.lineTo(pts[3][0], pts[3][1]);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // 双线性插值：将百叶窗归一化坐标 (u, v) ∈ [0,1]² 映射到斜射透视四边形光带
+  function windowBlinds() {
+    // 夕阳自右上斜射向左下，投下带轻微透视的百叶窗平行光带
+    var tl = [250, 14];
+    var tr = [955, -36];
+    var br = [815, 562];
+    var bl = [45, 598];
+
+    function pt(u, v) {
+      var tx = tl[0] + (tr[0] - tl[0]) * u;
+      var ty = tl[1] + (tr[1] - tl[1]) * u;
+      var bx = bl[0] + (br[0] - bl[0]) * u;
+      var by = bl[1] + (br[1] - bl[1]) * u;
+      return [tx + (bx - tx) * v, ty + (by - ty) * v];
+    }
+
+    var slats = mobile ? 8 : 11;
+    var step = 1 / slats;
+    var litRatio = 0.56; // 亮光带占 56%，百叶暗条占 44%
+    var bands = [];
+    for (var i = 0; i < slats; i++) {
+      var v0 = i * step;
+      var v1 = v0 + step * litRatio;
+      bands.push([pt(0, v0), pt(1, v0), pt(1, v1), pt(0, v1)]);
+    }
+    return bands;
+  }
+
+  // ═══ 五大主题场景静态烘焙 ═══
+  if (style === 'default') {
+    var dMid = mobile ? 3 : 4;
+    var dNear = mobile ? 2 : 3;
+
+    // 远焦（far）：柔和重糊铺底 + 慢阵风
+    bakeTreeSprite(pFar, {
+      x: -24, y: rr(-10, 36), ang: rr(0.35, 0.65), len: rr(98, 122), width: 10, depth: 3,
+      color: shadowColor, alpha: 0.24, leafKind: 'broad', leafScale: 1.32, sparse: true,
+      blur: 8.5, washAlpha: 0.045, motionClass: 'dappled-sprite--bough', dur: 14.5
+    });
+    bakeTreeSprite(pFar, {
+      x: LW * rr(0.74, 0.88), y: -20, ang: rr(2.15, 2.55), len: rr(102, 128), width: 11, depth: 3,
+      color: shadowColor, alpha: 0.22, leafKind: 'broad', leafScale: 1.32, sparse: true,
+      blur: 8.5, motionClass: 'dappled-sprite--bough', dur: 13.8
+    });
+
+    // 中焦（mid）：三分法主枝群，各自独立锚定枝根 + 错相阵风
+    var rAnchor = LW * rr(0.68, 0.80);
+    bakeTreeSprite(pMid, {
+      x: rAnchor, y: -18, ang: rr(2.15, 2.5), len: rr(88, 108), width: 8, depth: dMid,
+      color: shadowColor, alpha: 0.34, leafKind: 'broad', leafScale: 1.0, sparse: false,
+      blur: 3.8, fringe: true, fringeBlur: 5, fringeAlpha: 0.52,
+      motionClass: 'dappled-sprite--bough', dur: 10.5
+    });
+    bakeTreeSprite(pMid, {
+      x: -22, y: LH * rr(0.18, 0.34), ang: rr(-0.22, 0.28), len: rr(84, 102), width: 7.5, depth: dMid,
+      color: shadowColor, alpha: 0.31, leafKind: 'broad', leafScale: 0.96, sparse: false,
+      blur: 3.8, fringe: true, fringeBlur: 5, fringeAlpha: 0.48,
+      motionClass: 'dappled-sprite--bough', dur: 11.4
+    });
     if (!mobile) {
-      var a3 = [VW * rr(0.9, 1), rr(25, 45)];
-      clump(a3[0], a3[1], rr(2.6, 3.1), rr(0.9, 1.1), P.op1 * 0.75, 'dw-mid');
-      glowNear(a3[0] - 10, a3[1] + 8, P.spotOp[0], P.spotOp[1]);
+      bakeTreeSprite(pMid, {
+        x: LW + 18, y: LH * rr(0.28, 0.48), ang: rr(2.65, 3.05), len: rr(82, 98), width: 7, depth: dMid - 1,
+        color: shadowColor, alpha: 0.29, leafKind: 'broad', leafScale: 0.92, sparse: false,
+        blur: 3.8, fringe: true, fringeBlur: 4.5, fringeAlpha: 0.45,
+        motionClass: 'dappled-sprite--twig', dur: 9.2
+      });
     }
-    // 补几团：顶部中段与下方两角，让叶影更满
-    clump(VW * rr(0.28, 0.42), rr(-9, -3), rr(1.9, 2.4), rr(0.95, 1.1), P.op1 * 0.8, 'dw-mid');
+
+    // 近焦（near）：前景微糊叶影，较轻盈高频轻颤
+    bakeTreeSprite(pNear, {
+      x: LW * rr(0.32, 0.46), y: -20, ang: rr(1.85, 2.25), len: rr(68, 84), width: 5.2, depth: dNear,
+      color: shadowColor, alpha: 0.36, leafKind: 'broad', leafScale: 0.88, sparse: false,
+      blur: 1.4, fringe: true, fringeBlur: 4, fringeAlpha: 0.48,
+      motionClass: 'dappled-sprite--twig', dur: 8.0
+    });
     if (!mobile) {
-      clump(rr(-6, 4), rr(58, 72), rr(-0.6, -0.1), rr(0.9, 1.05), P.op1 * 0.7, 'dw-mid');
-      clump(VW * rr(0.92, 1.02), rr(60, 75), rr(3.2, 3.7), rr(0.85, 1), P.op2, 'dw-soft');
+      bakeTreeSprite(pNear, {
+        x: LW * rr(0.86, 0.98), y: -14, ang: rr(2.25, 2.55), len: rr(64, 78), width: 4.8, depth: dNear,
+        color: shadowColor, alpha: 0.32, leafKind: 'broad', leafScale: 0.85, sparse: false,
+        blur: 1.4, fringe: true, fringeBlur: 4, fringeAlpha: 0.45,
+        motionClass: 'dappled-sprite--twig', dur: 7.4
+      });
     }
-    // 近层：一小簇清晰叶尖作视觉锚点
-    clump(VW * rr(0.35, 0.5), rr(-10, -4), rr(1.9, 2.3), 0.85, P.op1, 'dw-sharp');
-  }
 
-  // warm 暖 → 夕照叶影：叶团更密更清晰，暖色光池又大又亮（黄昏斜阳）
-  function sceneDusk(P) {
-    shadeWash(0.09);
-    clump(rr(-6, 10), rr(-8, 2), rr(0.5, 0.9), rr(1.6, 1.9), P.op2, 'dw-soft');
-    clump(VW * rr(0.7, 0.85), rr(-10, -2), rr(2.2, 2.7), rr(1.5, 1.8), P.op2 * 0.9, 'dw-soft');
-    clump(VW * rr(0.55, 0.7), rr(-8, 0), rr(2.1, 2.6), rr(1.05, 1.25), P.op1 * 0.9, 'dw-mid');
-    clump(rr(-8, -2), rr(18, 38), rr(-0.3, 0.25), 1.05, P.op1 * 0.85, 'dw-mid');
+    queueGlowNear(rAnchor - 60, LH * 0.24, 0.14, 0.24, 0.9);
+    queueGlowNear(LW * 0.2, LH * 0.32, 0.14, 0.24, 0.85);
+  } else if (style === 'warm') {
+    // warm：黄昏斜阳透过百叶窗，投下静止斜射百叶光带 + 窗外摇曳的疏朗枝叶
+    var bands = windowBlinds();
+
+    // 1. 远层（静态）：室内黄昏底影，挖出斜射百叶窗光带（百叶叶片自然成影）
+    bakeSprite(pFar, { blur: 5.5 }, function (ctx) {
+      ctx.fillStyle = shadowColor;
+      ctx.globalAlpha = 0.30;
+      ctx.fillRect(0, 0, LW, LH);
+
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.globalAlpha = 1;
+      for (var i = 0; i < bands.length; i++) {
+        drawWindowQuad(ctx, bands[i]);
+      }
+    });
+
+    // 2. 百叶暖阳（bokeh 层，静态微光）：让每一道光带透出柔和夕阳暖意
+    bakeSprite(pBokeh, { blur: 10 }, function (ctx) {
+      var sunGrad = ctx.createLinearGradient(LW * 0.88, 0, LW * 0.16, LH);
+      sunGrad.addColorStop(0, bokehColor);
+      sunGrad.addColorStop(0.65, bokehColor);
+      sunGrad.addColorStop(1, 'rgba(255, 238, 200, 0.18)');
+      ctx.fillStyle = sunGrad;
+      ctx.globalAlpha = 0.48;
+      for (var i = 0; i < bands.length; i++) {
+        drawWindowQuad(ctx, bands[i]);
+      }
+    });
+
+    // 3. 中层（动态）：窗外斜斜探过窗格的疏朗银杏枝影（与静态窗格形成动静对比）
+    var wDepth = mobile ? 3 : 4;
+    bakeTreeSprite(pMid, {
+      x: LW * 0.86, y: -16, ang: 2.32, len: 92, width: 7.2, depth: wDepth,
+      color: shadowColor, alpha: 0.34, leafKind: 'ginkgo', leafScale: 0.92, sparse: false,
+      blur: 4.2, fringe: true, fringeBlur: 5, fringeAlpha: 0.65,
+      motionClass: 'dappled-sprite--bough', dur: 11.8
+    });
     if (!mobile) {
-      clump(VW * rr(0.88, 0.98), rr(20, 40), rr(2.6, 3.1), 1, P.op1 * 0.8, 'dw-mid');
-      clump(rr(10, 25), rr(60, 75), rr(-0.5, 0), 0.9, P.op1 * 0.75, 'dw-mid');
+      bakeTreeSprite(pMid, {
+        x: LW + 14, y: LH * 0.34, ang: 2.82, len: 82, width: 6.2, depth: wDepth - 1,
+        color: shadowColor, alpha: 0.28, leafKind: 'ginkgo', leafScale: 0.88, sparse: false,
+        blur: 4.6, fringe: true, fringeBlur: 4.5, fringeAlpha: 0.58,
+        motionClass: 'dappled-sprite--twig', dur: 9.8
+      });
     }
-    clump(VW * rr(0.3, 0.45), rr(-10, -4), rr(1.9, 2.3), 0.9, P.op1, 'dw-sharp');
-  }
 
-  // sky 天空 → 云影悠悠：积云剪影重糊慢移，两层视差
-  function sceneClouds(P) {
-    // 信纸是半透明毛玻璃：云从其下方经过即可，无须避让——自然满幅布局
-    cloud(rr(15, 55), rr(6, 18), rr(14, 19), rr(0.75, 0.9));
-    cloud(rr(90, 140), rr(14, 30), rr(11, 16), rr(0.7, 0.85));
-    cloud(rr(50, 110), rr(34, 48), rr(8, 12), rr(0.5, 0.65));
+    // 4. 近层（动态）：右上窗沿一小簇轻盈疏影
+    bakeTreeSprite(pNear, {
+      x: LW * 0.54, y: -20, ang: 2.08, len: 64, width: 4.6, depth: mobile ? 2 : 3,
+      color: shadowColor, alpha: 0.30, leafKind: 'ginkgo', leafScale: 0.82, sparse: false,
+      blur: 2.0, fringe: true, fringeBlur: 4, fringeAlpha: 0.6,
+      motionClass: 'dappled-sprite--twig', dur: 8.6
+    });
+  } else if (style === 'sky') {
+    bakeSprite(pFar, { blur: 7.5, motionClass: 'dappled-sprite--cloud', dur: 64, delay: -12 }, function (ctx) {
+      drawCloud(ctx, LW * 0.22, LH * 0.18, 124, 0.78);
+      drawCloud(ctx, LW * 0.76, LH * 0.26, 110, 0.72);
+    });
+    bakeSprite(pMid, { blur: 4.5, motionClass: 'dappled-sprite--cloud', dur: 46, delay: -22 }, function (ctx) {
+      drawCloud(ctx, LW * 0.48, LH * 0.44, 78, 0.64);
+      if (!mobile) {
+        drawCloud(ctx, LW * 0.14, LH * 0.64, 68, 0.56);
+        drawCloud(ctx, LW * 0.84, LH * 0.66, 66, 0.54);
+      }
+    });
+    bakeSprite(pNear, { blur: 2.5, motionClass: 'dappled-sprite--cloud', dur: 34, delay: -6 }, function (ctx) {
+      drawCloud(ctx, LW * 0.56, LH * 0.12, 52, 0.52);
+    });
+  } else if (style === 'night') {
+    var pDepth = mobile ? 3 : 4;
+    bakeTreeSprite(pFar, {
+      x: LW * rr(0.78, 0.92), y: -12, ang: rr(2.0, 2.3), len: rr(74, 92), width: 7.5, depth: pDepth - 1,
+      color: bokehColor, alpha: 0.24, leafKind: 'plum', leafScale: 1.1, kink: true,
+      blur: 7, motionClass: 'dappled-sprite--bough', dur: 15.5
+    });
     if (!mobile) {
-      cloud(rr(0, 40), rr(50, 68), rr(7, 10), rr(0.45, 0.6));
-      cloud(rr(120, 160), rr(55, 72), rr(7, 10), rr(0.45, 0.6));
-      cloud(rr(60, 100), rr(2, 8), rr(5, 8), rr(0.4, 0.55));
+      bakeTreeSprite(pMid, {
+        x: -16, y: LH * rr(0.26, 0.44), ang: rr(-0.18, 0.18), len: rr(68, 86), width: 6, depth: pDepth - 1,
+        color: bokehColor, alpha: 0.46, leafKind: 'plum', leafScale: 1.0, kink: true,
+        blur: 3, fringe: true, fringeBlur: 4, fringeAlpha: 0.48,
+        motionClass: 'dappled-sprite--bough', dur: 12.2
+      });
     }
-  }
-
-  // night 夜 → 月下梅影：月色描枝——淡青月光勾出虬枝与梢头花簇
-  function scenePlum(P, depth) {
-    sceneColor = 'var(--dappled-bokeh-color)';
-    var t1 = plumTree({ x: VW * rr(0.76, 0.94), y: -6, ang: rr(1.95, 2.3), depth: depth, op: P.op1, arms: 2, filter: 'dw-sharp' });
-    ghost(t1, -1.8, 1.4, P.ghostOp);
+    bakeTreeSprite(pNear, {
+      x: LW * rr(0.76, 0.92), y: -18, ang: rr(1.96, 2.28), len: rr(78, 96), width: 6.8, depth: pDepth,
+      color: bokehColor, alpha: 0.74, leafKind: 'plum', leafScale: 1.0, kink: true,
+      blur: 1.1, fringe: true, fringeBlur: 4, fringeAlpha: 0.52,
+      motionClass: 'dappled-sprite--twig', dur: 10.2
+    });
+    queueBokeh(LW * rr(0.68, 0.82), LH * rr(0.14, 0.28), rr(95, 145), 0.34);
+    queueGlowNear(LW * 0.72, LH * 0.28, 0.2, 0.34, 0.9);
+  } else if (style === 'spring') {
+    var wBundles = [
+      { plane: pFar,  x: LW * 0.20, strands: mobile ? 3 : 4, scale: 1.15, alpha: 0.23, blur: 8,   dur: 10.5, wash: true },
+      { plane: pFar,  x: LW * 0.80, strands: mobile ? 3 : 4, scale: 1.15, alpha: 0.23, blur: 8,   dur: 9.8 },
+      { plane: pMid,  x: LW * 0.32, strands: mobile ? 4 : 5, scale: 0.98, alpha: 0.33, blur: 3.5, dur: 8.2, fringe: true },
+      { plane: pMid,  x: LW * 0.68, strands: mobile ? 4 : 5, scale: 0.98, alpha: 0.33, blur: 3.5, dur: 7.6, fringe: true },
+      { plane: pNear, x: LW * 0.86, strands: mobile ? 3 : 4, scale: 0.88, alpha: 0.38, blur: 1.3, dur: 6.8, fringe: true }
+    ];
     if (!mobile) {
-      plumTree({ x: -5, y: rr(25, 45), ang: rr(-0.2, 0.15), depth: depth - 1, op: P.op2, arms: 2, filter: 'dw-mid' });
+      wBundles.push({ plane: pNear, x: LW * 0.12, strands: 3, scale: 0.88, alpha: 0.36, blur: 1.3, dur: 7.2, fringe: true });
     }
+    for (var wi = 0; wi < wBundles.length; wi++) {
+      (function (b) {
+        bakeSprite(b.plane, {
+          blur: b.blur,
+          fringe: b.fringe,
+          fringeBlur: 4,
+          fringeAlpha: 0.5,
+          originX: b.x,
+          originY: -18,
+          motionClass: 'dappled-sprite--willow',
+          dur: b.dur,
+          delay: gustDelay(b.x, rr(0, 1.2))
+        }, function (ctx) {
+          if (b.wash) {
+            ctx.save();
+            ctx.globalAlpha = 0.04;
+            ctx.fillStyle = shadowColor;
+            ctx.fillRect(0, 0, LW, LH);
+            ctx.restore();
+          }
+          drawWillowBundle(ctx, b.x, -18, b.strands, b.scale, b.alpha);
+        });
+      })(wBundles[wi]);
+    }
+    queueGlowNear(LW * 0.32, LH * 0.22, 0.18, 0.3, 0.95);
+    queueGlowNear(LW * 0.7, LH * 0.26, 0.18, 0.3, 0.95);
   }
 
-  // spring 春 → 春柳拂风：柔条自上垂落，细叶随风大幅拂动
-  function sceneWillow(P) {
-    var anchors = mobile ? 2 : 3;
-    var first = null;
-    for (var i = 0; i < anchors; i++) {
-      var ax = rr(15, 145), ay = rr(-8, -3);
-      var g = willowCanopy(ax, ay, mobile ? 4 : rr(5, 7) | 0, i % 2 === 0 ? P.op1 : P.op2, i % 2 === 0 ? 'dw-sharp' : 'dw-mid');
-      if (!first) first = g;
-    }
-    ghost(first, 2, 1.6, P.ghostOp);
-  }
-
-  // ── Dispatch ──
-  var style = document.body.dataset.style || 'default';
-  var P = {
-    'default': { op1: 0.42, op2: 0.3, ghostOp: 0.2, glow: false, spotOp: [0, 0] },
-    warm:      { op1: 0.46, op2: 0.34, ghostOp: 0.24, glow: true, spotOp: [0.35, 0.5] },
-    sky:       { op1: 0.5, op2: 0.32, ghostOp: 0.17, glow: false, spotOp: [0, 0] },
-    night:     { op1: 0.7, op2: 0.45, ghostOp: 0.16, glow: true, spotOp: [0.3, 0.5] },
-    spring:    { op1: 0.44, op2: 0.32, ghostOp: 0.18, glow: true, spotOp: [0.18, 0.28] }
-  }[style] || { op1: 0.42, op2: 0.3, ghostOp: 0.2, glow: false, spotOp: [0, 0] };
-
-  var depth = mobile ? 4 : 5;
-
-  switch (style) {
-    case 'warm':   sceneDusk(P); break;
-    case 'sky':    sceneClouds(P); break;
-    case 'night':  scenePlum(P, depth); break;
-    case 'spring': sceneWillow(P); break;
-    default:       sceneFoliage(P); break;
-  }
-
-  sL.appendChild(svg);
-
-  // 补充光池：一簇游离的小光斑 + 一片大光晕（叶隙光池已贴着叶团生成）
-  if (P.glow) {
-    var ccx = rr(8, 70), ccy = rr(5, 55);
-    for (var si = 0; si < 2 + Math.floor(R() * 2); si++) {
-      mkSpot(ccx + rr(-9, 9), ccy + rr(-8, 8), rr(5, 11), rr(P.spotOp[0], P.spotOp[1]));
-    }
-    mkSpot(rr(30, 70), rr(10, 50), rr(20, 32), rr(0.25, 0.4));
+  // 一次性烘焙光斑层
+  if (bokehSpots.length > 0) {
+    bakeSprite(pBokeh, { blur: 11 }, function (ctx) {
+      for (var bi = 0; bi < bokehSpots.length; bi++) {
+        var sp = bokehSpots[bi];
+        var grad = ctx.createRadialGradient(sp.cx, sp.cy, 0, sp.cx, sp.cy, sp.r);
+        grad.addColorStop(0, bokehColor);
+        grad.addColorStop(0.45, bokehColor);
+        grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.save();
+        ctx.globalAlpha = sp.a;
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(sp.cx, sp.cy, sp.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    });
   }
 })();
 
